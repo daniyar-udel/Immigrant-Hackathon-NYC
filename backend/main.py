@@ -46,6 +46,10 @@ class SessionRunRequest(BaseModel):
     qna: list[dict[str, str]] = Field(default_factory=list)
 
 
+class MLPredictRequest(BaseModel):
+    session_state: dict[str, Any] = Field(default_factory=dict)
+
+
 @app.get("/api/health")
 def health() -> dict[str, str]:
     return {"status": "ok", "product": "InvestorBridge AI"}
@@ -71,7 +75,7 @@ async def analyze_deck(
 
     text = "\n".join(part for part in [startup_brief, deck_text, uploaded_text] if part.strip())
     if not text.strip():
-        text = "FounderBridge AI helps immigrant technical founders become investor-ready through live pitch simulation, deck analysis, delivery coaching, and investor Q&A."
+        text = "InvestorBridge AI helps immigrant technical founders become investor-ready through live pitch simulation, deck analysis, delivery coaching, and investor Q&A."
 
     result = graph.analyze_deck(text)
     result["file"] = file_meta
@@ -81,6 +85,11 @@ async def analyze_deck(
 @app.post("/api/investor-question")
 def investor_question(request: QuestionRequest) -> dict[str, str]:
     return graph.investor_question(request.stage, request.context)
+
+
+@app.post("/api/ml/predict-readiness")
+def predict_readiness(request: MLPredictRequest) -> dict[str, Any]:
+    return {"ml_prediction": graph.predict_readiness(request.session_state)}
 
 
 @app.post("/api/final-report")

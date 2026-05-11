@@ -25,6 +25,11 @@ except Exception:  # pragma: no cover
 if load_dotenv is not None:
     load_dotenv()
 
+try:
+    from .ml.model_service import ReadinessModelService
+except Exception:  # pragma: no cover - app should still boot without ML files
+    ReadinessModelService = None
+
 
 FILLER_WORDS = {
     "um",
@@ -36,6 +41,10 @@ FILLER_WORDS = {
     "sort of",
     "kind of",
 }
+FILLER_RE = re.compile(
+    r"\b(?:" + "|".join(re.escape(word) for word in sorted(FILLER_WORDS, key=len, reverse=True)) + r")\b",
+    re.I,
+)
 
 
 def _text(payload: dict[str, Any], *keys: str) -> str:
@@ -44,7 +53,7 @@ def _text(payload: dict[str, Any], *keys: str) -> str:
 
 def _contains(text: str, words: list[str]) -> bool:
     lower = text.lower()
-    return any(word in lower for word in words)
+    return any(re.search(rf"(?<![a-z0-9]){re.escape(word.lower())}(?![a-z0-9])", lower) for word in words)
 
 
 def _score_from_signals(base: int, signals: list[bool], weight: int = 7) -> int:
@@ -382,7 +391,7 @@ class SimulateAgent:
         words = re.findall(r"[\w']+", transcript.lower())
         duration = max(float(metrics.get("duration_seconds") or 90), 1)
         wpm = round(len(words) / duration * 60)
-        filler_count = sum(transcript.lower().count(word) for word in FILLER_WORDS)
+        filler_count = len(FILLER_RE.findall(transcript))
         eye_contact = int(metrics.get("eye_contact") or 68)
         confidence = int(metrics.get("confidence") or metrics.get("energy") or 72)
         return {
@@ -494,6 +503,7 @@ class PitchBridgeGraph:
         self.build_agent = BuildAgent()
         self.simulate_agent = SimulateAgent()
         self.improve_agent = ImproveAgent()
+        self.readiness_model = ReadinessModelService() if ReadinessModelService is not None else None
         self.rag_tool = MarketRagTool()
         self.llm_tool = LlmNarrativeTool()
         self.graph = self._build_graph()
@@ -565,10 +575,52 @@ class PitchBridgeGraph:
                     item["stronger"] = rewritten
         return {"improve": improvement}
 
+    def _decision_from_score(self, score: int) -> str:
+        return "Ready" if score >= 84 else "Almost Ready" if score >= 68 else "Not Ready"
+
+    def _predict_readiness(self, session_state: dict[str, Any]) -> dict[str, Any]:
+        if self.readiness_model is not None:
+            return self.readiness_model.predict_from_state(session_state)
+        improve = session_state.get("improve", {}) if isinstance(session_state.get("improve"), dict) else {}
+        validate = session_state.get("validate", {}) if isinstance(session_state.get("validate"), dict) else {}
+        score = int(round(float(improve.get("score") or validate.get("score") or 75)))
+        score = max(0, min(100, score))
+        return {
+            "readiness_score": score,
+            "readiness_probability": round(score / 100, 2),
+            "risk_level": "Low" if score >= 80 else "Medium" if score >= 65 else "High",
+            "model_version": "synthetic_v1",
+            "score_source": "fallback_heuristic",
+            "top_signals": [
+                "Validation score is usable but needs proof",
+                "Pitch delivery is directionally clear",
+                "Business model needs more evidence",
+            ],
+        }
+
+    def _attach_ml_prediction(self, result: dict[str, Any], session: dict[str, Any]) -> dict[str, Any]:
+        model_state = {**session, "session": session, **result}
+        ml_prediction = self._predict_readiness(model_state)
+        heuristic_score = result.get("improve", {}).get("score") if isinstance(result.get("improve"), dict) else None
+
+        if isinstance(result.get("improve"), dict):
+            result["improve"]["heuristic_score"] = heuristic_score
+            result["improve"]["ml_prediction"] = ml_prediction
+            result["improve"]["score"] = ml_prediction["readiness_score"]
+            result["improve"]["decision"] = self._decision_from_score(ml_prediction["readiness_score"])
+
+        result["ml_prediction"] = ml_prediction
+        result["final_score"] = ml_prediction["readiness_score"]
+        result["heuristic_score"] = heuristic_score
+        return result
+
+    def predict_readiness(self, session_state: dict[str, Any]) -> dict[str, Any]:
+        return self._predict_readiness(session_state)
+
     def run_session(self, session: dict[str, Any]) -> dict[str, Any]:
         if self.graph is not None:
             state = self.graph.invoke({"session": session})
-            return {
+            result = {
                 "validate": state["validate"],
                 "sharpen": state["sharpen"],
                 "build": state["build"],
@@ -576,6 +628,7 @@ class PitchBridgeGraph:
                 "improve": state["improve"],
                 "meta": state.get("meta", {}),
             }
+            return self._attach_ml_prediction(result, session)
         evidence = self.rag_tool.retrieve(session)
         session = {**session, "market_evidence": evidence}
         validation = self.validate_agent.run(session)
@@ -585,7 +638,7 @@ class PitchBridgeGraph:
         deck = self.build_agent.run(sharpened)
         simulation = self.simulate_agent.run(session, session.get("metrics", {}))
         improvement = self.improve_agent.run(validation, sharpened, simulation, session.get("qna", []))
-        return {
+        result = {
             "validate": validation,
             "sharpen": sharpened,
             "build": deck,
@@ -600,6 +653,7 @@ class PitchBridgeGraph:
                 "llm_mode": "qna_answer_rewrite",
             },
         }
+        return self._attach_ml_prediction(result, session)
 
     def analyze_deck(self, text: str) -> dict[str, Any]:
         session = {
@@ -645,6 +699,8 @@ class PitchBridgeGraph:
             "qna": payload.get("qna", []),
         }
         result = self.run_session(session)
+        ml_prediction = result.get("ml_prediction", {})
+        final_score = int(result.get("final_score") or result["improve"]["score"])
         return {
             "deck": {
                 "score": result["validate"]["score"],
@@ -669,7 +725,8 @@ class PitchBridgeGraph:
                 "coaching": result["improve"]["delivery_feedback"],
             },
             "feedback": {
-                "overall_score": result["improve"]["score"],
+                "overall_score": final_score,
+                "heuristic_score": result.get("heuristic_score"),
                 "readiness": result["improve"]["decision"],
                 "top_strengths": result["improve"]["strengths"],
                 "highest_risks": result["improve"]["weaknesses"],
@@ -677,6 +734,8 @@ class PitchBridgeGraph:
                 "practice_plan": result["improve"]["roadmap"],
                 "qna_review": payload.get("qna", []),
             },
+            "ml_prediction": ml_prediction,
+            "final_score": final_score,
         }
 
 

@@ -577,6 +577,17 @@ video {
   align-items: stretch;
 }
 
+.ml-grid {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+
+.ml-panel .metric {
+  flex: 1 1 150px;
+}
+
 .metric {
   min-width: 145px;
   border: 1px solid #d5ddd3;

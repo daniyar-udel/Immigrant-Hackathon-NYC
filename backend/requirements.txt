@@ -7,3 +7,11 @@ langgraph==1.1.10
 langchain-core==1.3.3
 langchain-openai==1.2.1
 openai==2.36.0
+pandas
+numpy
+scikit-learn
+joblib
+matplotlib
+nbformat
+nbclient
+ipykernel

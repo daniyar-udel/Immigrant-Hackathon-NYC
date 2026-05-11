@@ -35,6 +35,15 @@ type SessionInput = {
   qna: { question: string; answer: string }[];
 };
 
+type MLPrediction = {
+  readiness_score: number;
+  readiness_probability: number;
+  risk_level: "Low" | "Medium" | "High";
+  model_version: string;
+  score_source: string;
+  top_signals: string[];
+};
+
 type SessionResult = {
   validate: {
     score: number;
@@ -82,7 +91,12 @@ type SessionResult = {
     qna_feedback: string;
     rewritten_answers: { question: string; original: string; stronger: string }[];
     roadmap: string[];
+    heuristic_score?: number;
+    ml_prediction?: MLPrediction;
   };
+  ml_prediction?: MLPrediction;
+  final_score?: number;
+  heuristic_score?: number;
   meta?: {
     orchestrator: string;
     tools: string[];
@@ -90,6 +104,31 @@ type SessionResult = {
     llm_mode?: string;
   };
 };
+
+type TranscriptResult = {
+  0: { transcript: string };
+};
+
+type SpeechRecognitionResultEvent = {
+  results: ArrayLike<TranscriptResult>;
+};
+
+type SpeechRecognitionLike = {
+  continuous: boolean;
+  interimResults: boolean;
+  lang: string;
+  onresult: ((event: SpeechRecognitionResultEvent) => void) | null;
+  start: () => void;
+  stop: () => void;
+};
+
+type SpeechRecognitionConstructor = new () => SpeechRecognitionLike;
+
+type WindowWithSpeechRecognition = Window &
+  typeof globalThis & {
+    SpeechRecognition?: SpeechRecognitionConstructor;
+    webkitSpeechRecognition?: SpeechRecognitionConstructor;
+  };
 
 const API_URL = import.meta.env.VITE_API_URL ?? "http://localhost:8000";
 
@@ -106,6 +145,10 @@ const defaultSession: SessionInput = {
   qna: [],
 };
 
+function stopStream(stream: MediaStream | null) {
+  stream?.getTracks().forEach((track) => track.stop());
+}
+
 const steps = [
   { label: "Validate", icon: <Target size={17} /> },
   { label: "Sharpen", icon: <PenLine size={17} /> },
@@ -121,6 +164,7 @@ function App() {
   const [busy, setBusy] = React.useState(false);
   const [cameraStream, setCameraStream] = React.useState<MediaStream | null>(null);
   const [screenStream, setScreenStream] = React.useState<MediaStream | null>(null);
+  const [micStream, setMicStream] = React.useState<MediaStream | null>(null);
   const [micOn, setMicOn] = React.useState(false);
   const [isPitching, setIsPitching] = React.useState(false);
   const [seconds, setSeconds] = React.useState(0);
@@ -128,7 +172,12 @@ function App() {
   const [answer, setAnswer] = React.useState("");
   const cameraRef = React.useRef<HTMLVideoElement>(null);
   const screenRef = React.useRef<HTMLVideoElement>(null);
-  const recognitionRef = React.useRef<any>(null);
+  const recognitionRef = React.useRef<SpeechRecognitionLike | null>(null);
+  const mediaRef = React.useRef<{
+    camera: MediaStream | null;
+    screen: MediaStream | null;
+    mic: MediaStream | null;
+  }>({ camera: null, screen: null, mic: null });
 
   React.useEffect(() => {
     if (cameraRef.current && cameraStream) cameraRef.current.srcObject = cameraStream;
@@ -137,6 +186,27 @@ function App() {
   React.useEffect(() => {
     if (screenRef.current && screenStream) screenRef.current.srcObject = screenStream;
   }, [screenStream]);
+
+  React.useEffect(() => {
+    mediaRef.current.camera = cameraStream;
+  }, [cameraStream]);
+
+  React.useEffect(() => {
+    mediaRef.current.screen = screenStream;
+  }, [screenStream]);
+
+  React.useEffect(() => {
+    mediaRef.current.mic = micStream;
+  }, [micStream]);
+
+  React.useEffect(() => {
+    return () => {
+      recognitionRef.current?.stop?.();
+      stopStream(mediaRef.current.camera);
+      stopStream(mediaRef.current.screen);
+      stopStream(mediaRef.current.mic);
+    };
+  }, []);
 
   React.useEffect(() => {
     if (!isPitching) return;
@@ -153,30 +223,51 @@ function App() {
 
   async function runSession(nextStep?: number) {
     setBusy(true);
-    const payload = {
-      ...session,
-      metrics: {
-        duration_seconds: seconds || 90,
-        eye_contact: eyeContact || 72,
-        confidence: confidence || 74,
-        energy: energy || 76,
-      },
-    };
-    const response = await fetch(`${API_URL}/api/session/run`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    setResult(await response.json());
-    setBusy(false);
-    if (typeof nextStep === "number") setActiveStep(nextStep);
+    try {
+      const payload = {
+        ...session,
+        metrics: {
+          duration_seconds: seconds || 90,
+          eye_contact: eyeContact || 72,
+          confidence: confidence || 74,
+          energy: energy || 76,
+        },
+      };
+      const response = await fetch(`${API_URL}/api/session/run`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (!response.ok) throw new Error(`AI workflow failed with HTTP ${response.status}`);
+      setResult(await response.json());
+      if (typeof nextStep === "number") setActiveStep(nextStep);
+    } catch (error) {
+      window.alert(error instanceof Error ? error.message : "AI workflow failed");
+    } finally {
+      setBusy(false);
+    }
   }
 
   function update<K extends keyof SessionInput>(key: K, value: SessionInput[K]) {
     setSession((current) => ({ ...current, [key]: value }));
   }
 
+  function stopAllMedia() {
+    recognitionRef.current?.stop?.();
+    recognitionRef.current = null;
+    stopStream(mediaRef.current.camera);
+    stopStream(mediaRef.current.screen);
+    stopStream(mediaRef.current.mic);
+    mediaRef.current = { camera: null, screen: null, mic: null };
+    setCameraStream(null);
+    setScreenStream(null);
+    setMicStream(null);
+    setMicOn(false);
+    setIsPitching(false);
+  }
+
   function loadDemoFounder() {
+    stopAllMedia();
     setSession(defaultSession);
     setResult(null);
     setActiveStep(0);
@@ -186,39 +277,59 @@ function App() {
   }
 
   async function startCamera() {
-    const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
-    setCameraStream(stream);
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+      stopStream(mediaRef.current.camera);
+      setCameraStream(stream);
+    } catch {
+      window.alert("Camera access was not enabled.");
+    }
   }
 
   async function startScreen() {
-    const stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
-    setScreenStream(stream);
+    try {
+      const stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+      stopStream(mediaRef.current.screen);
+      stream.getVideoTracks()[0]?.addEventListener("ended", () => setScreenStream(null));
+      setScreenStream(stream);
+    } catch {
+      window.alert("Screen sharing was not enabled.");
+    }
   }
 
   async function startMic() {
-    await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
-    setMicOn(true);
-    const SpeechRecognition = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
-    if (!SpeechRecognition) return;
-    const recognition = new SpeechRecognition();
-    recognition.continuous = true;
-    recognition.interimResults = true;
-    recognition.lang = "en-US";
-    recognition.onresult = (event: any) => {
-      let text = "";
-      for (let index = 0; index < event.results.length; index += 1) {
-        text += event.results[index][0].transcript;
-      }
-      update("transcript", text);
-    };
-    recognition.start();
-    recognitionRef.current = recognition;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+      stopStream(mediaRef.current.mic);
+      setMicStream(stream);
+      setMicOn(true);
+      const speechWindow = window as WindowWithSpeechRecognition;
+      const SpeechRecognition = speechWindow.SpeechRecognition ?? speechWindow.webkitSpeechRecognition;
+      if (!SpeechRecognition) return;
+      recognitionRef.current?.stop?.();
+      const recognition = new SpeechRecognition();
+      recognition.continuous = true;
+      recognition.interimResults = true;
+      recognition.lang = "en-US";
+      recognition.onresult = (event) => {
+        let text = "";
+        for (let index = 0; index < event.results.length; index += 1) {
+          text += event.results[index][0].transcript;
+        }
+        update("transcript", text);
+      };
+      recognition.start();
+      recognitionRef.current = recognition;
+    } catch {
+      window.alert("Microphone access was not enabled.");
+    }
   }
 
   function togglePitch() {
     if (isPitching) {
       setIsPitching(false);
       recognitionRef.current?.stop?.();
+      recognitionRef.current = null;
       return;
     }
     setSeconds(0);
@@ -559,6 +670,7 @@ function SimulateStep(props: {
 }
 
 function ImproveStep({ result, onBack, onRefresh, busy }: { result: SessionResult; onBack: () => void; onRefresh: () => void; busy: boolean }) {
+  const ml = result.ml_prediction ?? result.improve.ml_prediction;
   return (
     <div className="page">
       <PageHeader
@@ -574,6 +686,24 @@ function ImproveStep({ result, onBack, onRefresh, busy }: { result: SessionResul
           <p>{result.improve.qna_feedback}</p>
         </div>
       </section>
+      {ml && (
+        <section className="panel ml-panel">
+          <div className="section-heading">
+            <TrendingUp size={18} />
+            <div>
+              <h2>ML Investor Readiness Prediction</h2>
+              <p>Trained on synthetic founder pitch sessions for demo-safe scoring.</p>
+            </div>
+          </div>
+          <div className="ml-grid">
+            <Metric label="ML score" value={`${ml.readiness_score}`} />
+            <Metric label="Probability" value={`${Math.round(ml.readiness_probability * 100)}%`} />
+            <Metric label="Risk" value={ml.risk_level} />
+            <Metric label="Source" value={ml.score_source.replace(/_/g, " ")} />
+          </div>
+          <List title="Top signals" items={ml.top_signals} />
+        </section>
+      )}
       <div className="three-column">
         <section className="panel"><List title="Strengths" items={result.improve.strengths} /></section>
         <section className="panel"><List title="Weaknesses" items={result.improve.weaknesses} /></section>
